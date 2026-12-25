@@ -962,8 +962,85 @@
       setTimeout(()=>{ d.style.opacity=0; setTimeout(()=>d.remove(),300); }, 3000);
     }
     
-    function openModal(id) { document.getElementById(id).classList.remove("hidden"); if(id==='modalChatbot') renderChat(); }
-    function closeModal(id) { document.getElementById(id).classList.add("hidden"); }
+    // --- 管理者権限チェック＆UI強制リセット ---
+    function normalizeEmail(email) {
+      return (email || "").trim().toLowerCase();
+    }
+
+    function isCurrentUserMainAdmin() {
+      if (!currentUser?.email) return false;
+      return MAIN_ADMINS.map(normalizeEmail).includes(normalizeEmail(currentUser.email));
+    }
+
+    function isCurrentUserSubAdmin() {
+      if (!currentUser?.email) return false;
+      const email = normalizeEmail(currentUser.email);
+      return isCurrentUserMainAdmin() || subAdmins.map(normalizeEmail).includes(email);
+    }
+
+    function requireSubAdmin() {
+      if (!isCurrentUserSubAdmin()) {
+        resetAdminUI();
+        showToast("管理者権限がありません", "error");
+        return false;
+      }
+      return true;
+    }
+
+    function requireMainAdmin() {
+      if (!isCurrentUserMainAdmin()) {
+        const mainBlocks = document.getElementById("mainAdminBlocks");
+        if (mainBlocks) {
+          mainBlocks.classList.add("hidden");
+          mainBlocks.style.display = "none";
+        }
+        showToast("メイン管理者権限がありません", "error");
+        return false;
+      }
+      return true;
+    }
+
+    function resetAdminUI() {
+      // Tailwind CDNの読み込み遅延・失敗時にも確実に見えなくするため style.display も併用
+      ["adminBtn", "modalAdmin", "mainAdminBlocks"].forEach(id => {
+        const el = document.getElementById(id);
+        if (el) {
+          el.classList.add("hidden");
+          el.style.display = "none";
+        }
+      });
+      const admGlobalMsg = document.getElementById("admGlobalMsg");
+      if (admGlobalMsg) admGlobalMsg.value = "";
+      ["adminUnitList", "adminPendingQList", "adminQList", "adminAllChatsList", "aiDevResult"].forEach(id => {
+        const el = document.getElementById(id);
+        if (el) el.innerHTML = "";
+      });
+      document.getElementById("aiDevResult")?.classList.add("hidden");
+    }
+
+    function openModal(id) {
+      if (id === 'modalAdmin') {
+        if (!requireSubAdmin()) return;
+        const mainBlocks = document.getElementById("mainAdminBlocks");
+        if (mainBlocks) {
+          const showMain = isCurrentUserMainAdmin();
+          mainBlocks.classList.toggle("hidden", !showMain);
+          mainBlocks.style.display = showMain ? "" : "none";
+        }
+      }
+      const modal = document.getElementById(id);
+      if (!modal) return;
+      modal.classList.remove("hidden");
+      if (id === 'modalAdmin') modal.style.display = "";
+      if (id === 'modalChatbot') renderChat();
+    }
+
+    function closeModal(id) {
+      const modal = document.getElementById(id);
+      if (!modal) return;
+      modal.classList.add("hidden");
+      if (id === 'modalAdmin') modal.style.display = "none";
+    }
     
     // --- APIキーを保存する関数 ---
     function saveApiKey() {
@@ -1015,7 +1092,7 @@
     let isManualLogin = false;
 
     function resolveApprovalStatus(docSnap, email) {
-      if (MAIN_ADMINS.includes(email)) return "approved";
+      if (MAIN_ADMINS.map(normalizeEmail).includes(normalizeEmail(email))) return "approved";
       if (!docSnap.exists()) return "approved"; // ドキュメント未作成の既存ユーザー
       const status = docSnap.data().status;
       if (!status) return "approved";           // status未設定の既存ユーザー
@@ -1115,6 +1192,8 @@
     });
 
     async function logout() {
+      resetAdminUI();
+      subAdmins = [];
       stopAllRealtimeListeners();
       await window.signOut(window.fbAuth);
       location.reload();
@@ -1135,6 +1214,8 @@
               const msg = "⏳ 現在、管理者の承認待ちです。Navy Portal で承認された後に再度ログインしてください。";
               showAuthStatusAlert("pending", msg);
               alert(msg);
+              resetAdminUI();
+              subAdmins = [];
               await window.signOut(window.fbAuth);
               resetLoginBtn();
               return;
@@ -1143,6 +1224,8 @@
               const msg = "❌ この登録申請は承認されませんでした。";
               showAuthStatusAlert("rejected", msg);
               alert(msg);
+              resetAdminUI();
+              subAdmins = [];
               await window.signOut(window.fbAuth);
               resetLoginBtn();
               return;
@@ -1150,6 +1233,8 @@
           } catch (err) {
             const msg = "認証情報の確認に失敗しました: " + err.message;
             showAuthStatusAlert("error", msg);
+            resetAdminUI();
+            subAdmins = [];
             await window.signOut(window.fbAuth).catch(() => {});
             resetLoginBtn();
             return;
@@ -1158,6 +1243,8 @@
           // --- 承認済み（または既存ユーザー） ---
           clearAuthStatusAlert();
           resetLoginBtn();
+          resetAdminUI();
+          subAdmins = [];
           currentUser = u;
           document.getElementById("authScreen").classList.add("hidden");
           document.getElementById("mainHeader").classList.remove("hidden");
@@ -1175,8 +1262,8 @@
           if (heartTimerInterval) { clearInterval(heartTimerInterval); heartTimerInterval = null; }
           currentUser = null;
           document.getElementById("authScreen").classList.remove("hidden");
-          document.getElementById("mainHeader").classList.add("hidden");
-          document.getElementById("mainContent").classList.add("hidden");
+          resetAdminUI();
+          subAdmins = [];
           document.getElementById("adminBtn")?.classList.add("hidden");
           document.getElementById("mainAdminBlocks")?.classList.add("hidden");
           resetLoginBtn();
@@ -1186,11 +1273,12 @@
 
     // --- System Data (お知らせ＆単元管理) ---
     async function loadSystemData() {
+      subAdmins = []; // 前のログインユーザー時の権限リストが残らないようリセット
       try {
         const sSnap = await window.getDoc(window.doc(window.fbDb, 'artifacts', window.fbAppId, 'public', 'data', 'settings', 'global'));
         if(sSnap.exists()) {
           const d = sSnap.data();
-          subAdmins = d.admins || [DEFAULT_SUB_ADMIN];
+          subAdmins = Array.isArray(d.admins) ? d.admins : [DEFAULT_SUB_ADMIN];
           eventSettings = d.event || { expMulti:1, message:"" };
           explicitUnits = d.units || []; // 手動追加された単元リスト
 
@@ -1198,7 +1286,6 @@
           if(eventSettings.message) {
             document.getElementById("globalMessageText").innerText = eventSettings.message;
             document.getElementById("globalMessageArea").classList.remove("hidden");
-            document.getElementById("admGlobalMsg").value = eventSettings.message;
           } else {
             document.getElementById("globalMessageArea").classList.add("hidden");
           }
@@ -1207,6 +1294,7 @@
     }
 
     async function saveGlobalMessage() {
+      if (!requireSubAdmin()) return;
       const msg = document.getElementById("admGlobalMsg").value.trim();
       eventSettings.message = msg;
       try {
@@ -1783,14 +1871,23 @@ async function loadQuestions() {
 
     // --- Admin Functions (強化版) ---
     function setupAdminUI() {
-      const email = currentUser.email;
-      const isMainAdmin = MAIN_ADMINS.includes(email);
-      const isSubAdmin = subAdmins.includes(email) || isMainAdmin;
+      // まず必ず管理者UIを完全に隠して中身もクリアする
+      resetAdminUI();
 
-      if(isSubAdmin) {
-        document.getElementById("adminBtn").classList.remove("hidden");
+      if (currentUser && isCurrentUserSubAdmin()) {
+        const btn = document.getElementById("adminBtn");
+        btn.classList.remove("hidden");
+        btn.style.display = "";
         document.getElementById("inputApiKey").value = apiKey;
-        if(isMainAdmin) document.getElementById("mainAdminBlocks").classList.remove("hidden");
+
+        const admGlobalMsg = document.getElementById("admGlobalMsg");
+        if (admGlobalMsg) admGlobalMsg.value = eventSettings.message || "";
+
+        if (isCurrentUserMainAdmin()) {
+          const mainBlocks = document.getElementById("mainAdminBlocks");
+          mainBlocks.classList.remove("hidden");
+          mainBlocks.style.display = "";
+        }
       }
       document.getElementById("editProfileName").value = uData.name;
     }
@@ -1809,6 +1906,7 @@ function saveApiKey() {
 }
 
     async function addUnitHierarchy() {
+      if (!requireSubAdmin()) return;
       const sub = document.getElementById("admUnitSubj").value.trim();
       const lg = document.getElementById("admUnitLarge").value.trim();
       const sm = document.getElementById("admUnitSmall").value.trim();
@@ -1824,6 +1922,7 @@ function saveApiKey() {
     }
 
     function renderAdminUnitList() {
+      if (!isCurrentUserSubAdmin()) return;
       const list = document.getElementById("adminUnitList");
       if(!list) return;
       list.innerHTML = "";
@@ -1834,6 +1933,7 @@ function saveApiKey() {
     }
 
     async function removeExplicitUnit(i) {
+      if (!requireSubAdmin()) return;
       if(!confirm("削除しますか？")) return;
       explicitUnits.splice(i, 1);
       try {
@@ -1858,6 +1958,7 @@ function saveApiKey() {
     }
 
     async function loadPendingQuestions() {
+      if (!requireSubAdmin()) return;
       const list = document.getElementById("adminPendingQList"); list.innerHTML = "読込中...";
       try {
         const s = await window.getDocs(window.collection(window.fbDb, 'artifacts', window.fbAppId, 'public', 'data', 'pending_questions'));
@@ -1870,6 +1971,7 @@ function saveApiKey() {
       } catch(e) {}
     }
     async function approveQuestion(id, isApprove) {
+      if (!requireSubAdmin()) return;
       if(!confirm(isApprove ? "追加しますか？" : "削除しますか？")) return;
       try {
         const qData = pendingQs.find(q => q.id === id);
@@ -1881,17 +1983,20 @@ function saveApiKey() {
     }
 
     function renderAdminQuestionList() {
+      if (!isCurrentUserSubAdmin()) return;
       const f = document.getElementById("adminUnitFilter").value; const list = document.getElementById("adminQList"); list.innerHTML = "";
       let filtered = f === "all" ? allQs : allQs.filter(q => q.hierarchy.largeUnit === f);
       if(filtered.length === 0) return list.innerHTML = "問題がありません";
       filtered.forEach(q => { list.innerHTML += `<div class="flex justify-between border-b pb-1 mb-1"><span class="truncate w-3/4"><span class="text-blue-500 font-bold">[${q.hierarchy.smallUnit}]</span> ${q.question}</span><button onclick="deleteQuestion('${q.id}')" class="text-red-500"><i class="fa-solid fa-trash"></i></button></div>`; });
     }
     async function deleteQuestion(id) {
+      if (!requireSubAdmin()) return;
       if(!confirm("削除しますか？")) return;
       try { await window.deleteDoc(window.doc(window.fbDb, 'artifacts', window.fbAppId, 'public', 'data', 'questions', id)); allQs = allQs.filter(q => q.id !== id); renderAdminQuestionList(); showToast("削除しました", "success"); } catch(e) {}
     }
 
     async function manageAdminRole(action) {
+      if (!requireMainAdmin()) return;
       const email = document.getElementById("adminTargetEmail").value.trim();
       if(!email) return;
       if(action==='add' && !subAdmins.includes(email)) subAdmins.push(email);
@@ -1900,6 +2005,7 @@ function saveApiKey() {
     }
 
     async function generateAIQuestions() {
+      if (!requireSubAdmin()) return;
       if(!apiKey) return showToast("右上の鍵ボタンからGemini APIキーを設定してください", "error");
       
       const btn = document.getElementById("btnAiGen");
@@ -2002,6 +2108,7 @@ function saveApiKey() {
     }
 
     async function generateAndRunCode() {
+      if (!requireMainAdmin()) return;
       if(!apiKey) return; const prompt = document.getElementById("aiDevPrompt").value.trim(); if(!prompt) return;
       const btn = document.getElementById("btnAiDev"); const resBox = document.getElementById("aiDevResult");
       btn.innerText = "生成中..."; btn.disabled=true;
@@ -2726,6 +2833,7 @@ function saveApiKey() {
     // --- 教科と単元の管理（分離版） ---
     // 教科だけを追加する機能
     async function addSubjectAdmin() {
+      if (!requireSubAdmin()) return;
       const subj = document.getElementById("admNewSubj").value.trim();
       if (!subj) return showToast("教科名を入力してください", "warning");
       
@@ -2740,6 +2848,7 @@ function saveApiKey() {
 
     // 教科・単元リストの描画（セレクトボックスも更新）
     function renderAdminUnitList() {
+      if (!isCurrentUserSubAdmin()) return;
       const list = document.getElementById("adminUnitList");
       const subjSelect = document.getElementById("admUnitSubj");
       if (!list || !subjSelect) return;
@@ -2771,6 +2880,7 @@ function saveApiKey() {
 
     // 管理者設定の保存
     async function saveSystemSettingsAdmin() {
+      if (!requireSubAdmin()) return;
       try {
         await window.setDoc(window.doc(window.fbDb, 'artifacts', window.fbAppId, 'public', 'data', 'settings', 'global'), {
           units: explicitUnits
@@ -2779,6 +2889,7 @@ function saveApiKey() {
     }
 
     function deleteUnitAdmin(idx) {
+      if (!requireSubAdmin()) return;
       if(!confirm("本当に削除しますか？")) return;
       explicitUnits.splice(idx, 1);
       saveSystemSettingsAdmin().then(() => renderAdminUnitList());
@@ -2954,6 +3065,7 @@ function saveApiKey() {
     
     // 全チャットルームを取得する
     async function loadAdminAllChats() {
+      if (!requireMainAdmin()) return;
       const listContainer = document.getElementById("adminAllChatsList");
       listContainer.innerHTML = `<div class="text-center text-xs text-slate-500 py-4"><i class="fa-solid fa-spinner fa-spin"></i> 読み込み中...</div>`;
       
@@ -2996,6 +3108,7 @@ function saveApiKey() {
 
     // アコーディオンの開閉アニメーション
     window.toggleAdminChatAccordion = function(chatId) {
+      if (!requireMainAdmin()) return;
       const content = document.getElementById(`content-${chatId}`);
       const icon = document.getElementById(`icon-${chatId}`);
       content.classList.toggle("hidden");
@@ -3004,6 +3117,7 @@ function saveApiKey() {
 
     // 会話の中身を取得する
     window.loadAdminChatMessages = async function(chatId) {
+      if (!requireMainAdmin()) return;
       const content = document.getElementById(`content-${chatId}`);
       content.innerHTML = `<div class="text-center text-slate-400"><i class="fa-solid fa-spinner fa-spin"></i> 取得中...</div>`;
       
