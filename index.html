@@ -16,7 +16,7 @@
   <!-- Firebase SDK (v11.6.1) -->
   <script type="module">
     import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
-    import { getAuth, signInWithEmailAndPassword, createUserWithEmailAndPassword, onAuthStateChanged, signOut } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+    import { getAuth, signInWithEmailAndPassword, onAuthStateChanged, signOut } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
     import { getFirestore, doc, getDoc, setDoc, collection, getDocs, deleteDoc, query, where, onSnapshot, addDoc, orderBy } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
 
     const appId = 'chusan-navi-app';
@@ -37,7 +37,6 @@
     // グローバルにFirebase関数を登録（is not a function エラー対策）
     window.fbAuth = auth; window.fbDb = db; window.fbAppId = appId;
     window.signInWithEmailAndPassword = signInWithEmailAndPassword;
-    window.createUserWithEmailAndPassword = createUserWithEmailAndPassword;
     window.onAuthStateChanged = onAuthStateChanged; window.signOut = signOut;
     window.doc = doc; window.getDoc = getDoc; window.setDoc = setDoc;
     window.collection = collection; window.getDocs = getDocs; window.deleteDoc = deleteDoc;
@@ -113,12 +112,16 @@
     <div class="bg-white rounded-3xl p-8 max-w-sm w-full shadow-2xl">
       <h1 class="text-2xl font-black text-center mb-6 text-blue-600"><i class="fa-solid fa-graduation-cap"></i> 中3ナビ</h1>
       <div class="space-y-4">
+        <div id="authStatusAlert" class="hidden p-3.5 rounded-xl border text-xs font-bold leading-relaxed"></div>
         <input type="email" id="authEmail" class="w-full p-3 border rounded-xl bg-slate-50" placeholder="メールアドレス">
         <input type="password" id="authPassword" class="w-full p-3 border rounded-xl bg-slate-50" placeholder="パスワード (6文字以上)">
-        <input type="text" id="authName" class="w-full p-3 border rounded-xl bg-slate-50 hidden" placeholder="ニックネーム (新規登録時)">
-        <button onclick="handleAuth(false)" id="loginBtn" class="w-full bg-blue-600 text-white py-3 rounded-xl font-bold hover:bg-blue-700 transition">ログイン</button>
-        <button onclick="toggleSignup()" id="toggleSignupBtn" class="w-full text-xs text-blue-600 font-bold mt-2">新規登録はこちら</button>
-        <button onclick="handleAuth(true)" id="signupBtn" class="w-full bg-emerald-600 text-white py-3 rounded-xl font-bold hidden hover:bg-emerald-700 transition">登録して始める</button>
+        <button onclick="handleLogin()" id="loginBtn" class="w-full bg-blue-600 text-white py-3 rounded-xl font-bold hover:bg-blue-700 transition">ログイン</button>
+        <div class="p-3.5 rounded-xl bg-blue-50 border border-blue-200 text-center space-y-1.5">
+          <p class="text-xs font-bold text-blue-900">新規登録は Navy Portal から行ってください</p>
+          <a href="/navy-portal/" class="inline-block text-xs font-black text-blue-600 hover:underline">
+            🌐 Navy Portal へ移動する ➔
+          </a>
+        </div>
       </div>
     </div>
   </div>
@@ -1007,57 +1010,154 @@
       }
     }
 
-    // --- Auth ---
-    let isSignup = false;
-    function toggleSignup() {
-      isSignup = !isSignup;
-      document.getElementById("loginBtn").classList.toggle("hidden");
-      document.getElementById("signupBtn").classList.toggle("hidden");
-      document.getElementById("authName").classList.toggle("hidden");
-      document.getElementById("toggleSignupBtn").innerText = isSignup ? "すでにアカウントがある方はこちら" : "新規登録はこちら";
+    // --- Auth（ログイン専用・Navy Portal承認連携） ---
+    let unsubApprovalStatus = null;
+    let isManualLogin = false;
+
+    function resolveApprovalStatus(docSnap, email) {
+      if (MAIN_ADMINS.includes(email)) return "approved";
+      if (!docSnap.exists()) return "approved"; // ドキュメント未作成の既存ユーザー
+      const status = docSnap.data().status;
+      if (!status) return "approved";           // status未設定の既存ユーザー
+      return status;
     }
 
-    // 許可する個別のメールアドレスリスト
-    const ALLOWED_EMAILS = [
-      "tkszk.junjun.0753@gmail.com",
-      "mazza.deluxe77@gmail.com"
-    ];
+    function showAuthStatusAlert(type, message) {
+      const el = document.getElementById("authStatusAlert");
+      if (!el) return;
+      if (type === "pending") {
+        el.className = "p-3.5 rounded-xl border text-xs font-bold leading-relaxed bg-amber-50 text-amber-800 border-amber-300";
+      } else {
+        el.className = "p-3.5 rounded-xl border text-xs font-bold leading-relaxed bg-red-50 text-red-800 border-red-300";
+      }
+      el.innerText = message;
+    }
 
-    async function handleAuth(isUp) {
+    function clearAuthStatusAlert() {
+      const el = document.getElementById("authStatusAlert");
+      if (!el) return;
+      el.classList.add("hidden");
+      el.innerText = "";
+    }
+
+    function resetLoginBtn() {
+      const btn = document.getElementById("loginBtn");
+      if (!btn) return;
+      btn.disabled = false;
+      btn.innerText = "ログイン";
+    }
+
+    function stopAllRealtimeListeners() {
+      if (unsubApprovalStatus) { unsubApprovalStatus(); unsubApprovalStatus = null; }
+      if (typeof unsubPending === 'function') { unsubPending(); unsubPending = null; }
+      if (typeof unsubFriends === 'function') { unsubFriends(); unsubFriends = null; }
+      if (typeof unsubChat === 'function') { unsubChat(); unsubChat = null; }
+      if (matchState && typeof matchState.unsub === 'function') {
+        matchState.unsub();
+        matchState.unsub = null;
+      }
+    }
+
+    // ログイン中に管理者がステータスを「却下／承認待ち」へ変えた場合のリアルタイム強制ログアウト
+    function startApprovalStatusListener(email) {
+      if (unsubApprovalStatus) { unsubApprovalStatus(); unsubApprovalStatus = null; }
+      if (MAIN_ADMINS.includes(email)) return;
+
+      const statusRef = window.doc(window.fbDb, 'chatApp_users', email);
+      try {
+        unsubApprovalStatus = window.onSnapshot(statusRef, async (snap) => {
+          if (!snap.exists()) return;
+          const st = snap.data().status;
+          if (st === "pending" || st === "rejected") {
+            const msg = st === "pending"
+              ? "⏳ 現在、管理者の承認待ちです。Navy Portal で承認された後に再度ログインしてください。"
+              : "❌ この登録申請は承認されませんでした。";
+            showAuthStatusAlert(st, msg);
+            showToast(msg, "error");
+            stopAllRealtimeListeners();
+            await window.signOut(window.fbAuth);
+          }
+        }, (err) => {
+          // 学校PC等でonSnapshotが制限された場合はアプリを落とさず警告ログのみ出力
+          console.warn("承認ステータスのリアルタイム監視が制限されました:", err);
+        });
+      } catch (err) {
+        console.warn("承認ステータス監視エラー:", err);
+      }
+    }
+
+    async function handleLogin() {
       const e = document.getElementById("authEmail").value.trim();
       const p = document.getElementById("authPassword").value;
-      if(!e || !p) return showToast("入力が不足しています", "error");
+      if (!e || !p) return showAuthStatusAlert("error", "メールアドレスとパスワードを入力してください。");
 
-      // 新規登録時のみ、メールアドレスの制限チェックを行う
-      if(isUp) {
-        const isAllowedEmail = ALLOWED_EMAILS.includes(e);
-        const isAllowedDomain = e.endsWith("@nerima-edu.jp");
-
-        // リストにも入っておらず、学校用ドメインでもない場合はブロック！
-        if(!isAllowedEmail && !isAllowedDomain) {
-          return showToast("許可されたメールアドレス（または学校用アドレス）のみ登録できます", "error");
-        }
-      }
+      clearAuthStatusAlert();
+      const btn = document.getElementById("loginBtn");
+      btn.disabled = true;
+      btn.innerText = "確認中...";
+      isManualLogin = true;
 
       try {
-        if(isUp) {
-          const n = document.getElementById("authName").value || "生徒";
-          const cr = await window.createUserWithEmailAndPassword(window.fbAuth, e, p);
-          uData.name = n; uData.currentWeekStr = getISOWeekString();
-          await saveUserData(cr.user.uid);
-          showToast("登録完了！", "success");
-        } else {
-          await window.signInWithEmailAndPassword(window.fbAuth, e, p);
-          showToast("ログイン成功", "success");
-        }
-      } catch(err) { showToast(err.message, "error"); }
+        await window.signInWithEmailAndPassword(window.fbAuth, e, p);
+        // 承認チェックと画面切替は onAuthStateChanged で実行されます
+      } catch (err) {
+        isManualLogin = false;
+        showAuthStatusAlert("error", "ログイン失敗: " + err.message);
+        resetLoginBtn();
+      }
     }
 
-    async function logout() { await window.signOut(window.fbAuth); location.reload(); }
+    // Enterキーでログイン（日本語変換中の誤送信を防止）
+    ["authEmail", "authPassword"].forEach(id => {
+      document.getElementById(id)?.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" && !e.isComposing) handleLogin();
+      });
+    });
+
+    async function logout() {
+      stopAllRealtimeListeners();
+      await window.signOut(window.fbAuth);
+      location.reload();
+    }
 
     window.addEventListener('firebaseLoaded', () => {
       window.onAuthStateChanged(window.fbAuth, async (u) => {
-        if(u) {
+        if (u) {
+          const manual = isManualLogin;
+          isManualLogin = false;
+
+          try {
+            // --- 承認ステータス判定（データ読込・画面切替より前に実行） ---
+            const userSnap = await window.getDoc(window.doc(window.fbDb, 'chatApp_users', u.email));
+            const approvalStatus = resolveApprovalStatus(userSnap, u.email);
+
+            if (approvalStatus === "pending") {
+              const msg = "⏳ 現在、管理者の承認待ちです。Navy Portal で承認された後に再度ログインしてください。";
+              showAuthStatusAlert("pending", msg);
+              alert(msg);
+              await window.signOut(window.fbAuth);
+              resetLoginBtn();
+              return;
+            }
+            if (approvalStatus === "rejected") {
+              const msg = "❌ この登録申請は承認されませんでした。";
+              showAuthStatusAlert("rejected", msg);
+              alert(msg);
+              await window.signOut(window.fbAuth);
+              resetLoginBtn();
+              return;
+            }
+          } catch (err) {
+            const msg = "認証情報の確認に失敗しました: " + err.message;
+            showAuthStatusAlert("error", msg);
+            await window.signOut(window.fbAuth).catch(() => {});
+            resetLoginBtn();
+            return;
+          }
+
+          // --- 承認済み（または既存ユーザー） ---
+          clearAuthStatusAlert();
+          resetLoginBtn();
           currentUser = u;
           document.getElementById("authScreen").classList.add("hidden");
           document.getElementById("mainHeader").classList.remove("hidden");
@@ -1067,12 +1167,19 @@
           await loadQuestions();
           setupAdminUI(); updateHomeUI();
           startFriendListeners();
+          startApprovalStatusListener(u.email);
           checkInviteUrl();
+          if (manual) showToast("ログイン成功", "success");
         } else {
+          stopAllRealtimeListeners();
+          if (heartTimerInterval) { clearInterval(heartTimerInterval); heartTimerInterval = null; }
           currentUser = null;
           document.getElementById("authScreen").classList.remove("hidden");
           document.getElementById("mainHeader").classList.add("hidden");
           document.getElementById("mainContent").classList.add("hidden");
+          document.getElementById("adminBtn")?.classList.add("hidden");
+          document.getElementById("mainAdminBlocks")?.classList.add("hidden");
+          resetLoginBtn();
         }
       });
     });
