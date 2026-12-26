@@ -941,6 +941,97 @@
 
     let localConfig = JSON.parse(localStorage.getItem("chusan_local_conf")) || { tName: "期末テスト", tDate: new Date(Date.now()+14*86400000).toISOString().split('T')[0] };
 
+    window.showGlobalLock = function(type, customMsg = '') {
+        const screen = document.getElementById('global-lock-screen');
+        const icon = document.getElementById('lock-icon');
+        const title = document.getElementById('lock-title');
+        const desc = document.getElementById('lock-desc');
+        const btn = document.getElementById('lock-logout-btn');
+        
+        screen.classList.remove('hidden');
+        btn.classList.remove('hidden'); 
+        
+        if (type === 'quota') {
+            icon.textContent = '🛠️';
+            title.textContent = '自動メンテナンス中';
+            desc.innerHTML = '現在、サーバーの通信上限（無料枠）に達したため、<br>自動で自己防衛モード（メンテナンス）に移行しました。<br>翌日に上限がリセットされるまでお待ちください。';
+            btn.classList.add('hidden');
+        } else if (type === 'frozen') {
+            icon.textContent = '❄️';
+            title.textContent = 'アカウント凍結';
+            desc.innerHTML = 'あなたのアカウントは一時的に凍結されています。<br>管理者に連絡してください。';
+        } else if (type === 'banned') {
+            icon.textContent = '🚫';
+            title.textContent = 'アカウント永久追放';
+            desc.innerHTML = '規約違反等により、このアカウントは永久追放されました。<br>このアプリを利用することはできません。';
+        } else if (type === 'maintenance') {
+            icon.textContent = '🚧';
+            title.textContent = 'メンテナンス中';
+            const msgStr = typeof customMsg === 'string' ? customMsg : (customMsg ? String(customMsg) : '');
+            desc.innerHTML = msgStr ? msgStr.replace(/\n/g, '<br>') : '現在メンテナンス中です。<br>しばらくお待ちください。';
+        }
+    };
+
+    document.getElementById('lock-logout-btn')?.addEventListener('click', () => {
+        window.signOut(window.fbAuth).then(() => location.reload());
+    });
+
+    // --- リアルタイム・メンテナンス監視 ---
+    let unsubMaintenanceMode = null;
+    let maintCheckInterval = null;
+    let currentMaintConfig = null;
+
+    // --- 共通：自己防衛＆アカウントロック制御 ---
+    window.startMaintenanceListener = function(email) {
+        if (unsubMaintenanceMode) return;
+        
+        const MAIN_ADMINS = ['tkszk.junjun.0753@gmail.com', 'mazza.deluxe77@gmail.com'];
+        if (MAIN_ADMINS.includes(email)) return;
+
+        const checkSchedule = () => {
+            if (!currentMaintConfig) return;
+            const now = new Date();
+            let isScheduled = false;
+            
+            if (currentMaintConfig.autoStart) {
+                const startDate = new Date(currentMaintConfig.autoStart);
+                if (now >= startDate) {
+                    isScheduled = true;
+                    if (currentMaintConfig.autoEnd) {
+                        const endDate = new Date(currentMaintConfig.autoEnd);
+                        if (now > endDate) {
+                            isScheduled = false;
+                        }
+                    }
+                }
+            }
+
+            if (currentMaintConfig.isActive || isScheduled) {
+                window.showGlobalLock('maintenance', currentMaintConfig.message);
+            } else {
+                const screen = document.getElementById('global-lock-screen');
+                if (screen && !screen.classList.contains('hidden') && document.getElementById('lock-icon').textContent === '🚧') {
+                    location.reload();
+                }
+            }
+        };
+
+        // 中3ナビの仕様に合わせて window.doc 等を使用
+        unsubMaintenanceMode = window.onSnapshot(window.doc(window.fbDb, 'chatApp_settings', 'maintenance'), (snap) => {
+            if (snap.exists()) {
+                currentMaintConfig = snap.data();
+                checkSchedule();
+            }
+        }, (err) => {
+            if (err.code === 'resource-exhausted' || err.message?.includes('quota')) {
+                window.showGlobalLock('quota');
+            }
+        });
+        
+        if (maintCheckInterval) clearInterval(maintCheckInterval);
+        maintCheckInterval = setInterval(checkSchedule, 10000);
+    };
+    
     // --- Utility Functions ---
     function getISOWeekString() {
       const d = new Date(); d.setHours(0, 0, 0, 0); d.setDate(d.getDate() + 3 - (d.getDay() + 6) % 7);
@@ -1135,7 +1226,7 @@
       }
     }
 
-    // ログイン中に管理者がステータスを「却下／承認待ち」へ変えた場合のリアルタイム強制ログアウト
+    // ログイン中に管理者がステータスを変更した場合のリアルタイム強制ログアウト・ロック
     function startApprovalStatusListener(email) {
       if (unsubApprovalStatus) { unsubApprovalStatus(); unsubApprovalStatus = null; }
       if (MAIN_ADMINS.includes(email)) return;
@@ -1143,8 +1234,27 @@
       const statusRef = window.doc(window.fbDb, 'chatApp_users', email);
       try {
         unsubApprovalStatus = window.onSnapshot(statusRef, async (snap) => {
-          if (!snap.exists()) return;
+          // ▼ アカウントが削除された場合の反映
+          if (!snap.exists()) {
+            alert("アカウントが削除されました。ログアウトします。");
+            stopAllRealtimeListeners();
+            await window.signOut(window.fbAuth);
+            location.reload();
+            return;
+          }
+
           const st = snap.data().status;
+
+          // ▼ アカウント凍結・永久追放の反映
+          if (st === 'frozen' || snap.data().isFrozen) {
+            window.showGlobalLock('frozen');
+            return;
+          }
+          if (st === 'banned') {
+            window.showGlobalLock('banned');
+            return;
+          }
+
           if (st === "pending" || st === "rejected") {
             const msg = st === "pending"
               ? "⏳ 現在、管理者の承認待ちです。Navy Portal で承認された後に再度ログインしてください。"
@@ -1230,6 +1340,15 @@
               resetLoginBtn();
               return;
             }
+            // ▼ 新規追加：ログイン時に凍結・追放をチェック
+            if (approvalStatus === "frozen") {
+              window.showGlobalLock('frozen');
+              return;
+            }
+            if (approvalStatus === "banned") {
+              window.showGlobalLock('banned');
+              return;
+            }
           } catch (err) {
             const msg = "認証情報の確認に失敗しました: " + err.message;
             showAuthStatusAlert("error", msg);
@@ -1255,6 +1374,7 @@
           setupAdminUI(); updateHomeUI();
           startFriendListeners();
           startApprovalStatusListener(u.email);
+          window.startMaintenanceListener(u.email);
           checkInviteUrl();
           if (manual) showToast("ログイン成功", "success");
         } else {
@@ -3154,5 +3274,18 @@ function saveApiKey() {
       }
     }
   </script>
+  
+  <!-- 共通：サーバー上限エラー＆アカウント停止 画面 -->
+  <div id="global-lock-screen" class="hidden fixed inset-0 z-[9999] bg-slate-900 flex flex-col items-center justify-center p-6 text-center">
+      <div id="lock-icon" class="text-6xl mb-6">🛠️</div>
+      <h1 id="lock-title" class="text-2xl font-extrabold text-white mb-4">サーバーメンテナンス中</h1>
+      <p id="lock-desc" class="text-slate-300 text-sm max-w-md leading-relaxed font-bold mb-8">
+          現在、アクセス集中によりサーバーの上限に達しているため、アプリを一時的に停止しています。<br>
+          回復までしばらくお待ちください。
+      </p>
+      <button id="lock-logout-btn" class="hidden px-6 py-2.5 bg-red-600 hover:bg-red-700 text-white rounded-xl font-bold transition shadow-lg">
+          ログアウトして戻る
+      </button>
+  </div>
 </body>
 </html>
